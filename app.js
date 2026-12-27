@@ -108,6 +108,21 @@ function formatDate(dt) {
   return `${dd}/${mm}/${yyyy}`;
 }
 
+function monthEnd(year, monthIndex) {
+  return new Date(year, monthIndex + 1, 0); // day 0 = last day of the previous month
+}
+
+// The effective due date of a policy: last day of its due month
+function dueOf(record) {
+  const d = parseDate(record.dueDate);
+  return d ? monthEnd(d.getFullYear(), d.getMonth()) : null;
+}
+
+function formatMonth(record) {
+  const d = dueOf(record);
+  return d ? d.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }) : '';
+}
+
 function toISODate(dt) {
   const d = dt instanceof Date ? dt : parseDate(dt);
   if (!d) return '';
@@ -159,7 +174,7 @@ function saveRecords() {
 // ---------- STATUS MACHINE ----------
 function deriveStatus(record) {
   if (record.paid === true) return 'Paid';
-  const D = parseDate(record.dueDate);
+  const D = dueOf(record);
   if (!D) return 'none';
   const T = todayMidnight();
   const diff = daysBetween(D, T); // positive if T is after D
@@ -170,7 +185,7 @@ function deriveStatus(record) {
 
 function isDueSoon(record) {
   if (record.paid) return false;
-  const D = parseDate(record.dueDate);
+  const D = dueOf(record);
   if (!D) return false;
   const T = todayMidnight();
   const diff = daysBetween(D, T); // negative if due in future
@@ -187,13 +202,9 @@ function isDefaulter(record) {
 }
 
 function advanceDueDate(record) {
-  const D = parseDate(record.dueDate);
+  const D = dueOf(record);
   if (!D) return record.dueDate;
-  // Keep the original day of month: 31 Jan -> 28 Feb -> 31 Mar
-  const next = new Date(D.getFullYear(), D.getMonth() + (MODES[record.mode] || 1), 1);
-  const last = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
-  next.setDate(Math.min(record.dueDay || D.getDate(), last));
-  return formatDate(next);
+  return formatDate(monthEnd(D.getFullYear(), D.getMonth() + (MODES[record.mode] || 1)));
 }
 
 // ---------- THEME ----------
@@ -290,7 +301,7 @@ function dataCardHTML(r) {
       <div class="row-meta">
         <span>${escapeHtml(r.policyNumber)}</span>
         <span>${escapeHtml(r.mode)}</span>
-        <span>Due ${formatDate(r.dueDate)}</span>
+        <span>Due ${formatMonth(r)}</span>
         <span class="amount">${formatAmount(r.amount)}</span>
       </div>
     </div>`;
@@ -509,7 +520,7 @@ function openDetail(id) {
         <div class="detail-row"><span class="key">Mode</span><span class="val">${escapeHtml(r.mode)}</span></div>
         <div class="detail-row"><span class="key">Date of Birth</span><span class="val">${formatDate(r.dob)}</span></div>
         <div class="detail-row"><span class="key">Phone</span><span class="val">+91 ${escapeHtml(r.phone)}</span></div>
-        <div class="detail-row"><span class="key">Due Date</span><span class="val">${formatDate(r.dueDate)}</span></div>
+        <div class="detail-row"><span class="key">Due Month</span><span class="val">${formatMonth(r)}</span></div>
         <div class="detail-row"><span class="key">Premium Amount</span><span class="val">${formatAmount(r.amount)}</span></div>
         <div class="detail-row"><span class="key">Status</span><span class="val">${status === 'none' ? '—' : status}</span></div>
       </div>
@@ -589,8 +600,14 @@ function openForm(id) {
           </div>
         </div>
         <div class="form-group">
-          <label for="f-due">Due Date</label>
-          <input id="f-due" type="date" required value="${toISODate(r?.dueDate) || ''}">
+          <label for="f-due-month">Due Month</label>
+          <select id="f-due-month">
+            ${Array.from({ length: 12 }, (_, i) => `<option value="${i}" ${((r && dueOf(r)) || new Date()).getMonth() === i ? 'selected' : ''}>${new Date(2000, i).toLocaleDateString('en-IN', { month: 'long' })}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="f-due-year">Due Year</label>
+          <input id="f-due-year" type="number" inputmode="numeric" min="2000" max="2100" value="${((r && dueOf(r)) || new Date()).getFullYear()}">
         </div>
         <div class="form-group">
           <label for="f-amount">Premium Amount</label>
@@ -627,7 +644,8 @@ function submitForm() {
   const mode = document.getElementById('f-mode').value;
   const dobRaw = document.getElementById('f-dob').value;
   const phone = document.getElementById('f-phone').value.trim().replace(/\D/g, '');
-  const dueRaw = document.getElementById('f-due').value;
+  const dueMonth = Number(document.getElementById('f-due-month').value);
+  const dueYear = Number(document.getElementById('f-due-year').value);
   const amountStr = document.getElementById('f-amount').value;
 
   if (!policyNumber) {
@@ -647,11 +665,11 @@ function submitForm() {
     showToast(dob ? 'Date of birth cannot be in the future' : 'Date of birth is missing or invalid', 'error');
     return;
   }
-  const dueDate = parseDate(dueRaw);
-  if (!dueDate) {
-    showToast('Due date is missing or invalid', 'error');
+  if (!Number.isInteger(dueYear) || dueYear < 2000 || dueYear > 2100) {
+    showToast('Due year must be between 2000 and 2100', 'error');
     return;
   }
+  const dueDate = monthEnd(dueYear, dueMonth);
   const amount = parseFloat(amountStr);
   if (isNaN(amount) || amount < 0) {
     showToast(amountStr ? 'Premium amount cannot be negative' : 'Premium amount is required', 'error');
