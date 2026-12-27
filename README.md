@@ -51,11 +51,7 @@ Sync uses the **Google Drive API** with the narrow `drive.file` scope (only file
 4. Authorised JavaScript origins — add every origin you will use, e.g.:
    - `http://localhost:8080`
    - `https://your-domain.com`
-5. Authorised redirect URIs — same origins (the app uses the implicit/token flow and returns to the same page):
-   - `http://localhost:8080/`
-   - `http://localhost:8080/index.html`
-   - `https://your-domain.com/`
-   - `https://your-domain.com/index.html`
+5. Authorised redirect URI: copy the exact value shown at the bottom of the app's Settings screen.
 6. Copy the **Client ID** (ends with `.apps.googleusercontent.com`).
 
 ### 3. Put the Client ID in `.env`
@@ -79,11 +75,11 @@ The app loads `./.env` at startup (no build step). Restart or hard-refresh after
 ### 4. Use Sync
 
 - Tap **Sync** on Home, Data, or Settings.
-- First time: Google sign-in popup / redirect appears; grant Drive file access.
+- First time: Google sign-in page opens (redirect); grant Drive file access.
 - The app creates a folder `LIC-Policies` and a file `data.json` (visible only to this app under `drive.file` scope).
 - Later taps merge remote + local by record `id` using `updatedAt` (last-write-wins per policy), then push the result back.
 
-Token is stored in `localStorage`. If a call returns 401, the next Sync will ask you to sign in again. **Sign out of Google** in Settings clears the token.
+Token and its expiry are stored in `localStorage`. Deletions sync too. If a call returns 401, the next Sync will ask you to sign in again. **Sign out of Google** in Settings clears the token.
 
 ## Data model
 

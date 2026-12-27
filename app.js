@@ -10,7 +10,13 @@ const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const STORAGE_KEY = 'lic-manager-records';
 const THEME_KEY = 'lic-manager-theme';
 const TOKEN_KEY = 'lic-manager-gtoken';
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
+const DELETED_KEY = 'lic-manager-deleted';
+const PENDING_SYNC_KEY = 'lic-manager-pending-sync';
+const STATE_KEY = 'lic-manager-oauth-state';
+const DRIVE_FOLDER = DRIVE_FILE_NAME.split('/')[0];
+const DRIVE_FILE = DRIVE_FILE_NAME.split('/')[1];
+const MODES = { 'Monthly': 1, '3 Months': 3, 'Half-Yearly': 6, 'Yearly': 12 };
 
 // ---------- STATE ----------
 let records = [];
@@ -18,6 +24,11 @@ let currentView = 'home';
 let editingId = null;
 let googleToken = null;
 let midnightTimer = null;
+let deleted = {}; // id -> time deleted, so deletions sync too
+let envError = 'Still loading .env, try again';
+let syncing = false;
+let searchQuery = '';
+const collapsed = new Set();
 
 /** Parse a simple KEY=VALUE .env text (no export, no multiline). */
 function parseEnvText(text) {
@@ -44,13 +55,14 @@ function parseEnvText(text) {
 async function loadEnv() {
   try {
     const res = await fetch('./.env', { cache: 'no-store' });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const env = parseEnvText(await res.text());
-    if (env.GOOGLE_CLIENT_ID) {
-      GOOGLE_CLIENT_ID = env.GOOGLE_CLIENT_ID.trim();
-    }
+    if (!res.ok) throw new Error(`Could not load .env (HTTP ${res.status})`);
+    const id = (parseEnvText(await res.text()).GOOGLE_CLIENT_ID || '').trim();
+    if (!id) envError = 'GOOGLE_CLIENT_ID is missing from .env';
+    else if (id.startsWith('YOUR_')) envError = 'GOOGLE_CLIENT_ID in .env is still the placeholder';
+    else if (!id.endsWith('.apps.googleusercontent.com')) envError = 'GOOGLE_CLIENT_ID in .env must end with .apps.googleusercontent.com';
+    else { GOOGLE_CLIENT_ID = id; envError = ''; }
   } catch (err) {
-    console.warn('Could not load .env — set GOOGLE_CLIENT_ID in .env for Drive sync.', err);
+    envError = err instanceof TypeError ? `Could not load .env: ${err.message}` : err.message;
   }
 }
 
@@ -105,17 +117,6 @@ function toISODate(dt) {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-function addMonths(date, months) {
-  const d = new Date(date.getTime());
-  const day = d.getDate();
-  d.setMonth(d.getMonth() + months);
-  // Handle month overflow (e.g. Jan 31 + 1 month)
-  if (d.getDate() !== day) {
-    d.setDate(0);
-  }
-  d.setHours(0, 0, 0, 0);
-  return d;
-}
 
 function daysBetween(a, b) {
   // a and b are Date at midnight
@@ -128,17 +129,31 @@ function formatAmount(n) {
 }
 
 function loadRecords() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    records = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(records)) records = [];
-  } catch {
-    records = [];
-  }
+  const read = (key, fallback, valid) => {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    try {
+      const value = JSON.parse(raw);
+      if (!valid(value)) throw new Error('unexpected format');
+      return value;
+    } catch (err) {
+      localStorage.setItem(key + '-corrupt', raw); // keep a copy before anything overwrites it
+      showToast(`Saved data is damaged (${err.message}). A backup copy was kept.`, 'error');
+      return fallback;
+    }
+  };
+  records = read(STORAGE_KEY, [], Array.isArray).filter(Boolean);
+  deleted = read(DELETED_KEY, {}, (v) => v && typeof v === 'object');
 }
 
 function saveRecords() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+    localStorage.setItem(DELETED_KEY, JSON.stringify(deleted));
+  } catch (err) {
+    showToast(`Could not save on this device: ${err.message}`, 'error');
+    throw err;
+  }
 }
 
 // ---------- STATUS MACHINE ----------
@@ -174,14 +189,11 @@ function isDefaulter(record) {
 function advanceDueDate(record) {
   const D = parseDate(record.dueDate);
   if (!D) return record.dueDate;
-  let months = 1;
-  switch (record.mode) {
-    case 'Monthly': months = 1; break;
-    case '3 Months': months = 3; break;
-    case 'Half-Yearly': months = 6; break;
-    case 'Yearly': months = 12; break;
-  }
-  return formatDate(addMonths(D, months));
+  // Keep the original day of month: 31 Jan -> 28 Feb -> 31 Mar
+  const next = new Date(D.getFullYear(), D.getMonth() + (MODES[record.mode] || 1), 1);
+  const last = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
+  next.setDate(Math.min(record.dueDay || D.getDate(), last));
+  return formatDate(next);
 }
 
 // ---------- THEME ----------
@@ -201,7 +213,7 @@ function applyTheme(pref) {
   document.documentElement.setAttribute('data-theme', resolved);
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    meta.setAttribute('content', resolved === 'dark' ? '#0b0f14' : '#f4f6f9');
+    meta.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
   }
   // Update theme buttons
   document.querySelectorAll('.theme-btn').forEach((btn) => {
@@ -225,7 +237,7 @@ function showToast(msg, type = 'info') {
     el.style.opacity = '0';
     el.style.transition = 'opacity 200ms';
     setTimeout(() => el.remove(), 220);
-  }, 2800);
+  }, type === 'error' ? 6000 : 2800);
 }
 
 // ---------- SVG ICONS (inline helpers) ----------
@@ -255,7 +267,7 @@ function chipHTML(status) {
 
 function homeCardHTML(r) {
   return `
-    <div class="policy-card" data-id="${r.id}" role="button" tabindex="0">
+    <div class="policy-card" data-id="${escapeHtml(r.id)}" role="button" tabindex="0">
       <div class="row-top">
         <span class="name">${escapeHtml(r.name)}</span>
         <span class="amount">${formatAmount(r.amount)}</span>
@@ -270,7 +282,7 @@ function homeCardHTML(r) {
 function dataCardHTML(r) {
   const status = deriveStatus(r);
   return `
-    <div class="policy-card" data-id="${r.id}" role="button" tabindex="0">
+    <div class="policy-card" data-id="${escapeHtml(r.id)}" role="button" tabindex="0">
       <div class="row-top">
         <span class="name">${escapeHtml(r.name)}</span>
         ${chipHTML(status)}
@@ -327,35 +339,14 @@ function renderHome() {
 
   el.innerHTML = html;
 
-  // Bind section toggles
-  el.querySelectorAll('.section-header').forEach((hdr) => {
-    hdr.addEventListener('click', () => {
-      hdr.closest('.section').classList.toggle('collapsed');
-    });
-  });
-
-  // Bind cards
-  el.querySelectorAll('.policy-card').forEach((card) => {
-    card.addEventListener('click', () => openDetail(card.dataset.id));
-    card.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        openDetail(card.dataset.id);
-      }
-    });
-  });
-
   document.getElementById('btn-sync-home')?.addEventListener('click', () => doSync());
 }
 
 function buildSection(title, cls, list) {
   if (list.length === 0) return '';
-  const cards = list.map((r, i) => {
-    const delay = i * 40;
-    return homeCardHTML(r).replace('class="policy-card"', `class="policy-card" style="animation-delay:${delay}ms"`);
-  }).join('');
+  const cards = list.map(homeCardHTML).join('');
   return `
-    <div class="section ${cls}">
+    <div class="section ${cls}${collapsed.has(cls) ? ' collapsed' : ''}" data-section="${cls}">
       <div class="section-header" role="button" tabindex="0">
         <span class="dot"></span>
         <span class="title">${title}</span>
@@ -394,14 +385,11 @@ function renderSearch() {
       return;
     }
     results.innerHTML = matched.map(dataCardHTML).join('');
-    results.querySelectorAll('.policy-card').forEach((card) => {
-      card.addEventListener('click', () => openDetail(card.dataset.id));
-    });
   }
 
-  input.addEventListener('input', runSearch);
+  input.value = searchQuery;
+  input.addEventListener('input', () => { searchQuery = input.value; runSearch(); });
   runSearch();
-  setTimeout(() => input.focus(), 100);
 }
 
 function renderData() {
@@ -420,9 +408,6 @@ function renderData() {
         : sorted.map(dataCardHTML).join('')}
     </div>`;
 
-  el.querySelectorAll('.policy-card').forEach((card) => {
-    card.addEventListener('click', () => openDetail(card.dataset.id));
-  });
   document.getElementById('btn-sync-data')?.addEventListener('click', () => doSync());
 }
 
@@ -484,6 +469,10 @@ function renderSettings() {
         </div>
         <button class="btn-settings danger" id="btn-clear">Clear</button>
       </div>
+    </div>
+    <div class="settings-footer" style="overflow-wrap:anywhere">
+      Authorised redirect URI: ${escapeHtml(redirectUri())}
+      ${envError ? `<br><strong>${escapeHtml(envError)}</strong>` : ''}
     </div>
     <div class="settings-footer">LIC Manager v${APP_VERSION}</div>
     <input type="file" id="import-file" accept="application/json,.json" hidden>`;
@@ -583,7 +572,7 @@ function openForm(id) {
         <div class="form-group">
           <label for="f-mode">Mode</label>
           <select id="f-mode" required>
-            ${['Monthly', '3 Months', 'Half-Yearly', 'Yearly'].map((m) =>
+            ${Object.keys(MODES).map((m) =>
               `<option value="${m}" ${(r?.mode || 'Monthly') === m ? 'selected' : ''}>${m}</option>`
             ).join('')}
           </select>
@@ -628,7 +617,7 @@ function openForm(id) {
   // Focus first editable field
   setTimeout(() => {
     const first = isEdit ? document.getElementById('f-name') : document.getElementById('f-policy');
-    first?.focus();
+    if (!sheet.contains(document.activeElement)) first?.focus(); // never steal focus mid-typing
   }, 100);
 }
 
@@ -654,24 +643,24 @@ function submitForm() {
     return;
   }
   const dob = parseDate(dobRaw);
-  if (!dob) {
-    showToast('Invalid date of birth', 'error');
+  if (!dob || dob > todayMidnight()) {
+    showToast(dob ? 'Date of birth cannot be in the future' : 'Date of birth is missing or invalid', 'error');
     return;
   }
   const dueDate = parseDate(dueRaw);
   if (!dueDate) {
-    showToast('Invalid due date', 'error');
+    showToast('Due date is missing or invalid', 'error');
     return;
   }
   const amount = parseFloat(amountStr);
   if (isNaN(amount) || amount < 0) {
-    showToast('Invalid premium amount', 'error');
+    showToast(amountStr ? 'Premium amount cannot be negative' : 'Premium amount is required', 'error');
     return;
   }
 
   if (!editingId) {
     // Duplicate check on create
-    if (records.some((r) => r.policyNumber.toLowerCase() === policyNumber.toLowerCase())) {
+    if (records.some((r) => String(r.policyNumber).toLowerCase() === policyNumber.toLowerCase())) {
       showToast('Policy number already exists', 'error');
       return;
     }
@@ -683,6 +672,7 @@ function submitForm() {
       dob: formatDate(dob),
       phone,
       dueDate: formatDate(dueDate),
+      dueDay: dueDate.getDate(),
       amount: Math.round(amount * 100) / 100,
       paid: false,
       updatedAt: Date.now()
@@ -690,8 +680,10 @@ function submitForm() {
   } else {
     const idx = records.findIndex((r) => r.id === editingId);
     if (idx === -1) return;
+    const sameDue = formatDate(dueDate) === records[idx].dueDate;
     records[idx] = {
       ...records[idx],
+      dueDay: sameDue ? records[idx].dueDay || dueDate.getDate() : dueDate.getDate(),
       name,
       mode,
       dob: formatDate(dob),
@@ -734,7 +726,7 @@ function confirmDelete(id) {
     </div>
     <div class="sheet-body">
       <div class="confirm-box">
-        <p>This will permanently remove the policy from this device. This cannot be undone.</p>
+        <p>This will permanently remove the policy, including from Google Drive at the next sync. This cannot be undone.</p>
         <div class="confirm-actions">
           <button class="btn btn-secondary" id="btn-cancel-del">Cancel</button>
           <button class="btn btn-danger" id="btn-confirm-del">Delete</button>
@@ -744,6 +736,7 @@ function confirmDelete(id) {
   sheet.querySelector('.sheet-close').addEventListener('click', closeSheet);
   document.getElementById('btn-cancel-del').addEventListener('click', closeSheet);
   document.getElementById('btn-confirm-del').addEventListener('click', () => {
+    deleted[id] = Date.now();
     records = records.filter((r) => r.id !== id);
     saveRecords();
     closeSheet();
@@ -763,7 +756,7 @@ function confirmClearAll() {
     </div>
     <div class="sheet-body">
       <div class="confirm-box">
-        <p>Delete every policy stored on this device? This does not affect Google Drive until the next sync.</p>
+        <p>Delete every policy on this device? The next sync will also delete them from Google Drive. Export first if you want a backup.</p>
         <div class="confirm-actions">
           <button class="btn btn-secondary" id="btn-cancel-clear">Cancel</button>
           <button class="btn btn-danger" id="btn-confirm-clear">Clear All</button>
@@ -774,6 +767,7 @@ function confirmClearAll() {
   sheet.querySelector('.sheet-close').addEventListener('click', closeSheet);
   document.getElementById('btn-cancel-clear').addEventListener('click', closeSheet);
   document.getElementById('btn-confirm-clear').addEventListener('click', () => {
+    records.forEach((r) => { deleted[r.id] = Date.now(); });
     records = [];
     saveRecords();
     closeSheet();
@@ -794,72 +788,72 @@ function exportJSON() {
   a.href = url;
   a.download = 'lic-policies-export.json';
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
   showToast('Exported', 'success');
 }
 
-function importJSON(e) {
+/** Validate one imported record; throws the exact reason. */
+function readImported(x) {
+  if (!x || !String(x.policyNumber || '').trim()) throw new Error('policy number is missing');
+  const dob = parseDate(x.dob);
+  const due = parseDate(x.dueDate);
+  const phone = String(x.phone || '').replace(/\D/g, '');
+  const amount = Number(x.amount);
+  if (!String(x.name || '').trim()) throw new Error('name is missing');
+  if (!(x.mode in MODES)) throw new Error(`unknown mode "${x.mode}"`);
+  if (!dob) throw new Error('date of birth is missing or invalid');
+  if (!due) throw new Error('due date is missing or invalid');
+  if (phone.length !== 10) throw new Error('phone must be exactly 10 digits');
+  if (x.amount === '' || x.amount == null || !Number.isFinite(amount) || amount < 0) throw new Error('premium amount is invalid');
+  return {
+    id: String(x.id || uid()), policyNumber: String(x.policyNumber).trim(), name: String(x.name).trim(),
+    mode: x.mode, dob: formatDate(dob), phone, dueDate: formatDate(due),
+    dueDay: Number(x.dueDay) || due.getDate(), amount, paid: x.paid === true,
+    updatedAt: Number(x.updatedAt) || Date.now()
+  };
+}
+
+async function importJSON(e) {
   const file = e.target.files?.[0];
   if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    try {
-      const data = JSON.parse(reader.result);
-      const list = Array.isArray(data) ? data : data.records;
-      if (!Array.isArray(list)) throw new Error('Invalid format');
-      // Merge by id / policyNumber
-      const byId = new Map(records.map((r) => [r.id, r]));
-      for (const incoming of list) {
-        if (!incoming.policyNumber) continue;
-        const existing = byId.get(incoming.id) ||
-          records.find((r) => r.policyNumber === incoming.policyNumber);
-        if (existing) {
-          if ((incoming.updatedAt || 0) > (existing.updatedAt || 0)) {
-            Object.assign(existing, incoming);
-            existing.updatedAt = incoming.updatedAt || Date.now();
-          }
-        } else {
-          const rec = {
-            id: incoming.id || uid(),
-            policyNumber: String(incoming.policyNumber),
-            name: String(incoming.name || ''),
-            mode: ['Monthly', '3 Months', 'Half-Yearly', 'Yearly'].includes(incoming.mode)
-              ? incoming.mode
-              : 'Monthly',
-            dob: formatDate(parseDate(incoming.dob) || todayMidnight()),
-            phone: String(incoming.phone || '').replace(/\D/g, '').slice(0, 10),
-            dueDate: formatDate(parseDate(incoming.dueDate) || todayMidnight()),
-            amount: Number(incoming.amount) || 0,
-            paid: !!incoming.paid,
-            updatedAt: incoming.updatedAt || Date.now()
-          };
-          records.push(rec);
-          byId.set(rec.id, rec);
-        }
-      }
-      saveRecords();
-      showToast('Import complete', 'success');
-      refreshCurrentView();
-    } catch {
-      showToast('Invalid JSON file', 'error');
-    }
-  };
-  reader.readAsText(file);
   e.target.value = '';
+  try {
+    const data = JSON.parse(await file.text());
+    const list = Array.isArray(data) ? data : data?.records;
+    if (!Array.isArray(list)) throw new Error('the file has no "records" list');
+    const errors = [];
+    const incoming = [];
+    list.forEach((x, i) => {
+      try { incoming.push(readImported(x)); }
+      catch (err) { errors.push(`record ${i + 1}: ${err.message}`); }
+    });
+    // Importing a policy that was deleted earlier restores it
+    incoming.forEach((r) => {
+      if (deleted[r.id]) { delete deleted[r.id]; r.updatedAt = Date.now(); }
+    });
+    records = mergeData({ records, deleted }, { records: incoming }).records;
+    saveRecords();
+    refreshCurrentView();
+    if (errors.length) showToast(`Imported ${incoming.length}, skipped ${errors.length}. First problem: ${errors[0]}`, 'error');
+    else showToast(`Imported ${incoming.length} records`, 'success');
+  } catch (err) {
+    showToast(`Import failed: ${err.message}`, 'error');
+  }
 }
 
 // ---------- GOOGLE DRIVE SYNC ----------
 function loadToken() {
   try {
-    googleToken = localStorage.getItem(TOKEN_KEY) || null;
+    const t = JSON.parse(localStorage.getItem(TOKEN_KEY));
+    googleToken = t && t.expiresAt > Date.now() ? t.value : null;
   } catch {
     googleToken = null;
   }
 }
 
-function saveToken(token) {
-  googleToken = token;
-  if (token) localStorage.setItem(TOKEN_KEY, token);
+function saveToken(value, expiresIn) {
+  googleToken = value;
+  if (value) localStorage.setItem(TOKEN_KEY, JSON.stringify({ value, expiresAt: Date.now() + (Number(expiresIn) - 60) * 1000 }));
   else localStorage.removeItem(TOKEN_KEY);
 }
 
@@ -868,256 +862,159 @@ function signOutGoogle() {
   showToast('Signed out of Google', 'success');
 }
 
-function requestGoogleAuth() {
-  return new Promise((resolve, reject) => {
-    if (!GOOGLE_CLIENT_ID || GOOGLE_CLIENT_ID.startsWith('YOUR_')) {
-      showToast('Set GOOGLE_CLIENT_ID in .env first', 'error');
-      reject(new Error('No client ID'));
-      return;
-    }
-    const redirectUri = window.location.origin + window.location.pathname.replace(/\/?$/, '/');
-    const params = new URLSearchParams({
-      client_id: GOOGLE_CLIENT_ID,
-      redirect_uri: redirectUri,
-      response_type: 'token',
-      scope: DRIVE_SCOPE,
-      include_granted_scopes: 'true',
-      prompt: 'consent'
+function redirectUri() {
+  return location.origin + location.pathname.replace(/index\.html$/, '');
+}
+
+function startGoogleAuth() {
+  if (envError) return showToast(envError, 'error');
+  const state = uid() + uid();
+  sessionStorage.setItem(STATE_KEY, state);
+  sessionStorage.setItem(PENDING_SYNC_KEY, '1');
+  location.assign('https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+    client_id: GOOGLE_CLIENT_ID,
+    redirect_uri: redirectUri(),
+    response_type: 'token',
+    scope: DRIVE_SCOPE,
+    state
+  }));
+}
+
+/** Read the result Google puts in the URL. Returns true if a sync should follow. */
+function handleAuthReturn() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  if (!p.has('access_token') && !p.has('error')) return false;
+  history.replaceState(null, '', location.pathname + location.search);
+  const expected = sessionStorage.getItem(STATE_KEY);
+  const pending = sessionStorage.getItem(PENDING_SYNC_KEY);
+  sessionStorage.removeItem(STATE_KEY);
+  sessionStorage.removeItem(PENDING_SYNC_KEY);
+  if (!expected || p.get('state') !== expected) {
+    showToast('Google sign-in rejected: state did not match. Tap Sync again.', 'error');
+  } else if (p.has('error')) {
+    showToast(`Google sign-in failed: ${p.get('error_description') || p.get('error')}`, 'error');
+  } else {
+    saveToken(p.get('access_token'), p.get('expires_in') || 3600);
+    return !!pending;
+  }
+  return false;
+}
+
+/** All Google API calls go through here, so errors carry Google's own message. */
+async function driveRequest(url, options = {}) {
+  let res;
+  try {
+    res = await fetch(url.startsWith('http') ? url : `https://www.googleapis.com/drive/v3${url}`, {
+      ...options,
+      headers: { ...options.headers, Authorization: `Bearer ${googleToken}` }
     });
-    const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
-
-    // Use popup or redirect. For simplicity on mobile, use redirect and store hash.
-    // Check if we already have token in hash (returning from redirect)
-    const hash = window.location.hash.substring(1);
-    if (hash) {
-      const hparams = new URLSearchParams(hash);
-      const token = hparams.get('access_token');
-      if (token) {
-        window.history.replaceState(null, '', window.location.pathname + window.location.search);
-        saveToken(token);
-        resolve(token);
-        return;
-      }
-    }
-
-    // Open popup for desktop; redirect for mobile if popup blocked
-    const w = 500;
-    const h = 600;
-    const left = (screen.width - w) / 2;
-    const top = (screen.height - h) / 2;
-    const popup = window.open(
-      authUrl,
-      'google_oauth',
-      `width=${w},height=${h},left=${left},top=${top}`
-    );
-
-    if (!popup || popup.closed) {
-      // Fallback: full redirect
-      sessionStorage.setItem('lic-oauth-return', '1');
-      window.location.href = authUrl;
-      return;
-    }
-
-    const poll = setInterval(() => {
-      try {
-        if (popup.closed) {
-          clearInterval(poll);
-          reject(new Error('Auth cancelled'));
-          return;
-        }
-        const popupHash = popup.location.hash;
-        if (popupHash) {
-          const hparams = new URLSearchParams(popupHash.substring(1));
-          const token = hparams.get('access_token');
-          if (token) {
-            clearInterval(poll);
-            popup.close();
-            saveToken(token);
-            resolve(token);
-          }
-        }
-      } catch {
-        // cross-origin until redirect completes
-      }
-    }, 400);
-  });
-}
-
-async function ensureToken() {
-  if (googleToken) return googleToken;
-  return requestGoogleAuth();
-}
-
-async function driveRequest(path, options = {}) {
-  const token = await ensureToken();
-  const res = await fetch(`https://www.googleapis.com/drive/v3${path}`, {
-    ...options,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(options.headers || {})
-    }
-  });
+  } catch (err) {
+    throw new Error(navigator.onLine ? `Could not reach Google Drive: ${err.message}` : 'You are offline. Changes are saved on this device.');
+  }
+  if (res.ok) return res;
+  const body = await res.json().catch(() => null);
+  const detail = body?.error?.message || res.statusText || 'no details';
   if (res.status === 401) {
     saveToken(null);
-    throw new Error('Auth expired — please Sync again to sign in');
+    throw new Error(`Sign-in expired, tap Sync again (401: ${detail})`);
   }
-  return res;
+  throw new Error(`Google Drive error ${res.status}: ${detail}`);
 }
 
-async function findDriveFile() {
-  // Search for the file by name in appData-like space (drive.file scope)
-  const q = encodeURIComponent(`name='data.json' and trashed=false`);
-  const res = await driveRequest(`/files?q=${q}&spaces=drive&fields=files(id,name,parents)`);
-  if (!res.ok) throw new Error('Could not search Drive');
-  const data = await res.json();
-  // Prefer a file under a folder named LIC-Policies if present
-  if (data.files && data.files.length) {
-    return data.files[0].id;
-  }
-  return null;
+async function findFiles(q) {
+  const params = new URLSearchParams({ q: `${q} and trashed=false`, fields: 'files(id)', orderBy: 'modifiedTime desc' });
+  return (await (await driveRequest(`/files?${params}`)).json()).files || [];
 }
 
-async function createDriveFile(content) {
-  // Create folder if needed, then file — simplified: create file at root with name data.json
-  // For cleaner structure we try to create LIC-Policies folder first
-  let folderId = null;
-  const fq = encodeURIComponent(`name='LIC-Policies' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
-  const fres = await driveRequest(`/files?q=${fq}&spaces=drive&fields=files(id)`);
-  if (fres.ok) {
-    const fd = await fres.json();
-    if (fd.files && fd.files.length) folderId = fd.files[0].id;
-  }
-  if (!folderId) {
-    const meta = {
-      name: 'LIC-Policies',
-      mimeType: 'application/vnd.google-apps.folder'
-    };
-    const cres = await driveRequest('/files', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(meta)
-    });
-    if (cres.ok) {
-      const created = await cres.json();
-      folderId = created.id;
-    }
-  }
-
-  const metadata = {
-    name: 'data.json',
-    mimeType: 'application/json',
-    parents: folderId ? [folderId] : undefined
-  };
-  const boundary = '-------licboundary' + Date.now();
-  const body =
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
-    JSON.stringify(metadata) +
-    `\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n` +
-    content +
-    `\r\n--${boundary}--`;
-
-  const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+async function findOrCreateFolder() {
+  const mime = 'application/vnd.google-apps.folder';
+  const [found] = await findFiles(`name='${DRIVE_FOLDER}' and mimeType='${mime}'`);
+  if (found) return found.id;
+  const res = await driveRequest('/files', {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${googleToken}`,
-      'Content-Type': `multipart/related; boundary=${boundary}`
-    },
-    body
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: DRIVE_FOLDER, mimeType: mime })
   });
-  if (!res.ok) throw new Error('Could not create Drive file');
-  const file = await res.json();
-  return file.id;
+  return (await res.json()).id;
 }
 
-async function downloadDriveFile(fileId) {
-  const res = await driveRequest(`/files/${fileId}?alt=media`);
-  if (!res.ok) throw new Error('Could not download file');
-  return res.text();
+async function createDriveFile(folderId) {
+  const res = await driveRequest('/files', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: DRIVE_FILE, parents: [folderId], mimeType: 'application/json' })
+  });
+  return (await res.json()).id;
 }
 
-async function uploadDriveFile(fileId, content) {
-  const res = await fetch(
-    `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media`,
-    {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${googleToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: content
-    }
-  );
-  if (res.status === 401) {
-    saveToken(null);
-    throw new Error('Auth expired — please Sync again');
-  }
-  if (!res.ok) throw new Error('Could not upload file');
-}
-
-function mergeRecords(local, remote) {
-  const map = new Map();
-  for (const r of local) {
-    if (r && r.id) map.set(r.id, { ...r });
-  }
-  for (const r of remote) {
+/** Newest version of each policy wins; deletions beat older edits. */
+function mergeData(local, remote) {
+  const gone = { ...local.deleted };
+  for (const [id, t] of Object.entries(remote.deleted || {})) gone[id] = Math.max(t, gone[id] || 0);
+  const newer = (a, b) => (b.updatedAt || 0) > (a.updatedAt || 0) ? b : a;
+  const byId = new Map();
+  for (const r of [...local.records, ...remote.records]) {
     if (!r || !r.id) continue;
-    const existing = map.get(r.id);
-    if (!existing) {
-      map.set(r.id, { ...r });
-    } else if ((r.updatedAt || 0) > (existing.updatedAt || 0)) {
-      map.set(r.id, { ...r });
-    }
+    byId.set(r.id, byId.has(r.id) ? newer(byId.get(r.id), r) : r);
   }
-  return Array.from(map.values());
+  const byNumber = new Map();
+  for (const r of byId.values()) {
+    if (gone[r.id] >= (r.updatedAt || 0)) continue;
+    const key = String(r.policyNumber).toLowerCase();
+    const other = byNumber.get(key);
+    if (!other) { byNumber.set(key, r); continue; }
+    const keep = newer(other, r);
+    gone[(keep === r ? other : r).id] = Date.now();
+    byNumber.set(key, keep);
+  }
+  return { records: [...byNumber.values()], deleted: gone };
 }
 
-async function doSync() {
+async function doSync({ interactive = true } = {}) {
+  if (syncing) return;
+  if (!navigator.onLine) {
+    if (interactive) showToast('You are offline. Changes are saved on this device.', 'error');
+    return;
+  }
+  loadToken();
+  if (!googleToken) {
+    if (interactive) startGoogleAuth();
+    return;
+  }
+  syncing = true;
   try {
     showToast('Syncing…');
-    await ensureToken();
-
-    let fileId = await findDriveFile();
-    const localPayload = {
-      version: 1,
-      updatedAt: Date.now(),
-      records
-    };
-
-    if (!fileId) {
-      // First sync — upload local
-      const content = JSON.stringify(localPayload);
-      await createDriveFile(content);
-      showToast('Synced with Google Drive', 'success');
-      return;
+    const folderId = await findOrCreateFolder();
+    let [file] = await findFiles(`name='${DRIVE_FILE}' and '${folderId}' in parents`);
+    // Older versions could leave data.json outside the folder
+    if (!file) [file] = await findFiles(`name='${DRIVE_FILE}'`);
+    let remote = { records: [] };
+    if (file) {
+      const text = await (await driveRequest(`/files/${file.id}?alt=media`)).text();
+      if (text.trim()) {
+        try { remote = JSON.parse(text); }
+        catch (err) { throw new Error(`The Drive file is damaged and was not overwritten: ${err.message}`); }
+        if (!Array.isArray(remote?.records)) throw new Error('The Drive file has no "records" list and was not overwritten');
+      }
     }
-
-    // Pull remote
-    const remoteText = await downloadDriveFile(fileId);
-    let remoteRecords = [];
-    try {
-      const remote = JSON.parse(remoteText);
-      remoteRecords = Array.isArray(remote.records) ? remote.records : [];
-    } catch {
-      remoteRecords = [];
-    }
-
-    // Merge
-    const merged = mergeRecords(records, remoteRecords);
-    records = merged;
+    const merged = mergeData({ records, deleted }, remote);
+    records = merged.records;
+    deleted = merged.deleted;
     saveRecords();
     refreshCurrentView();
 
-    // Push
-    const out = {
-      version: 1,
-      updatedAt: Date.now(),
-      records: merged
-    };
-    await uploadDriveFile(fileId, JSON.stringify(out));
+    const id = file ? file.id : await createDriveFile(folderId);
+    await driveRequest(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: 1, updatedAt: Date.now(), ...merged })
+    });
     showToast('Synced with Google Drive', 'success');
   } catch (err) {
     console.error(err);
-    showToast(err.message || 'Sync failed', 'error');
+    showToast(err.message, 'error');
+  } finally {
+    syncing = false;
   }
 }
 
@@ -1147,6 +1044,7 @@ function switchView(name) {
   }
 
   refreshCurrentView();
+  if (name === 'search') document.getElementById('search-input').focus();
 }
 
 function refreshCurrentView() {
@@ -1173,29 +1071,33 @@ function scheduleMidnightRefresh() {
 }
 
 // ---------- INIT ----------
-async function init() {
-  await loadEnv();
-
+function init() {
+  applyTheme(getPreferredTheme()); // first, to avoid a flash of the wrong theme
   loadRecords();
   loadToken();
-
-  // Theme
-  applyTheme(getPreferredTheme());
+  document.querySelector('.sidebar-footer').textContent = `v${APP_VERSION}`;
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
     if (getPreferredTheme() === 'auto') applyTheme('auto');
   });
 
-  // Handle OAuth redirect return
-  const hash = window.location.hash.substring(1);
-  if (hash && hash.includes('access_token')) {
-    const hparams = new URLSearchParams(hash);
-    const token = hparams.get('access_token');
-    if (token) {
-      saveToken(token);
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-      showToast('Signed in to Google', 'success');
+  // One set of listeners for every card and section header
+  const main = document.querySelector('.main');
+  const activate = (e) => {
+    const card = e.target.closest('.policy-card');
+    if (card) return openDetail(card.dataset.id);
+    const section = e.target.closest('.section-header')?.parentElement;
+    if (section) {
+      const name = section.dataset.section;
+      section.classList.toggle('collapsed') ? collapsed.add(name) : collapsed.delete(name);
     }
-  }
+  };
+  main.addEventListener('click', activate);
+  main.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.policy-card, .section-header')) {
+      e.preventDefault();
+      activate(e);
+    }
+  });
 
   // Nav bindings
   document.querySelectorAll('[data-nav]').forEach((el) => {
@@ -1226,10 +1128,12 @@ async function init() {
   // Initial view
   switchView('home');
 
-  // Auto-sync on launch if token present and client ID is configured
-  if (googleToken && GOOGLE_CLIENT_ID && !GOOGLE_CLIENT_ID.startsWith('YOUR_')) {
-    setTimeout(() => doSync().catch(() => {}), 800);
-  }
+  // Load config without delaying the first screen
+  loadEnv().then(() => {
+    const returning = handleAuthReturn();
+    if (currentView === 'settings') renderSettings();
+    if (!envError && (returning || googleToken)) doSync({ interactive: false });
+  });
 }
 
 document.addEventListener('DOMContentLoaded', init);
