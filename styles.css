@@ -1298,3 +1298,48 @@ svg {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ============================================================
+   Responsive layout and motion
+   ============================================================ */
+html, body { overflow-x: clip; }
+html.elastic { overscroll-behavior-y: none; }
+.sheet-body { overscroll-behavior: contain; }
+#view-home > .topbar-meta { flex-direction: row; }
+.main, .view, .policy-card, .settings-row > div, .row-top .name { min-width: 0; }
+.row-meta span, .detail-row .val, .sheet-header h2, .toast { overflow-wrap: anywhere; }
+.settings-row { flex-wrap: wrap; }
+
+@media (min-width: 900px) {
+  .main { width: calc(100% - var(--sidebar-w)); max-width: 1200px; }
+  #view-home.active, .data-list, #search-results {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+    gap: 14px;
+    align-items: start;
+  }
+  #view-home > .topbar-meta, #view-home > .empty-state,
+  .data-list > .empty-state, #search-results > .empty-state { grid-column: 1 / -1; }
+  #view-home > .topbar-meta, #view-home > .section, .data-list > .policy-card { margin-bottom: 0 !important; }
+  #view-settings { max-width: 720px; }
+}
+
+@media (hover: hover) {
+  .policy-card:hover { transform: translateY(-2px); box-shadow: var(--shadow); }
+}
+.policy-card:active, .nav-item:not([data-nav="add"]):active, .theme-btn:active,
+.btn-sync:active, .btn-settings:active { transform: scale(0.97); }
+
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } }
+.enter .section, .enter .policy-card, .enter .settings-group, .enter .empty-state {
+  animation: rise 320ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+.enter :nth-child(2) { animation-delay: 40ms; }
+.enter :nth-child(3) { animation-delay: 80ms; }
+.enter :nth-child(4) { animation-delay: 120ms; }
+.section:not(.collapsed) .section-body { animation: rise 220ms ease backwards; }
+.toast { animation-fill-mode: backwards; } /* lets the fade-out work */
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation-delay: 0s !important; }
+}

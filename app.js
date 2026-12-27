@@ -1044,6 +1044,10 @@ function switchView(name) {
   }
 
   refreshCurrentView();
+  const view = document.getElementById(`view-${name}`);
+  view.classList.add('enter');
+  setTimeout(() => view.classList.remove('enter'), 600);
+  window.scrollTo(0, 0);
   if (name === 'search') document.getElementById('search-input').focus();
 }
 
@@ -1071,7 +1075,36 @@ function scheduleMidnightRefresh() {
 }
 
 // ---------- INIT ----------
+/** Rubber-band pull at the top and bottom edges. iOS already does this itself. */
+function enableElasticScroll() {
+  if (!matchMedia('(pointer: coarse)').matches || CSS.supports('-webkit-touch-callout', 'none') ||
+      matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  document.documentElement.classList.add('elastic');
+  const main = document.querySelector('.main');
+  let startY = null;
+  addEventListener('touchstart', (e) => {
+    startY = e.touches.length === 1 && !e.target.closest('.overlay, .bottom-nav') ? e.touches[0].clientY : null;
+    main.style.transition = 'none';
+  }, { passive: true });
+  addEventListener('touchmove', (e) => {
+    if (startY === null) return;
+    const dy = e.touches[0].clientY - startY;
+    const atTop = scrollY <= 0;
+    const atBottom = scrollY + innerHeight >= document.documentElement.scrollHeight - 1;
+    const pulling = (dy > 0 && atTop) || (dy < 0 && atBottom);
+    main.style.transform = pulling ? `translateY(${Math.sign(dy) * Math.pow(Math.abs(dy), 0.75)}px)` : '';
+  }, { passive: true });
+  const release = () => {
+    startY = null;
+    main.style.transition = 'transform 450ms cubic-bezier(0.22, 1.4, 0.36, 1)';
+    main.style.transform = '';
+  };
+  addEventListener('touchend', release);
+  addEventListener('touchcancel', release);
+}
+
 function init() {
+  enableElasticScroll();
   applyTheme(getPreferredTheme()); // first, to avoid a flash of the wrong theme
   loadRecords();
   loadToken();
