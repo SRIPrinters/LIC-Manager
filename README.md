@@ -11,6 +11,8 @@ Offline-first Progressive Web App for tracking LIC insurance policies. Data live
 | `index.html` | App shell |
 | `styles.css` | Design tokens, themes, layout, nav animations |
 | `app.js` | All logic (status machine, CRUD, sync, theme) |
+| `.env` | Local config — put your Google Client ID here |
+| `.env.example` | Template for `.env` |
 | `manifest.webmanifest` | PWA manifest (installable) |
 | `sw.js` | Service worker — offline app shell |
 
@@ -56,15 +58,23 @@ Sync uses the **Google Drive API** with the narrow `drive.file` scope (only file
    - `https://your-domain.com/index.html`
 6. Copy the **Client ID** (ends with `.apps.googleusercontent.com`).
 
-### 3. Paste the Client ID into the app
+### 3. Put the Client ID in `.env`
 
-Open `app.js` and replace the placeholder:
+Copy the example file (if you only have the example) and edit `.env`:
 
-```js
-const GOOGLE_CLIENT_ID = 'YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com';
+```bash
+cp .env.example .env
 ```
 
-with your real Client ID.
+Then set:
+
+```env
+GOOGLE_CLIENT_ID=your-real-id.apps.googleusercontent.com
+```
+
+The app loads `./.env` at startup (no build step). Restart or hard-refresh after changing it.
+
+> Web OAuth Client IDs are public by design (they live in the browser). Still avoid committing a production `.env` if your repo is public — use `.env.example` in git and keep the real value local, or inject it at deploy time.
 
 ### 4. Use Sync
 

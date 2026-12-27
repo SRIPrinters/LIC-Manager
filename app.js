@@ -3,8 +3,8 @@
    ============================================================ */
 
 // ---------- CONFIG ----------
-// Paste your Google OAuth 2.0 Web Client ID here (from Google Cloud Console)
-const GOOGLE_CLIENT_ID = 'YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com';
+// GOOGLE_CLIENT_ID is loaded from .env at startup (see loadEnv).
+let GOOGLE_CLIENT_ID = '';
 const DRIVE_FILE_NAME = 'LIC-Policies/data.json';
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const STORAGE_KEY = 'lic-manager-records';
@@ -18,6 +18,41 @@ let currentView = 'home';
 let editingId = null;
 let googleToken = null;
 let midnightTimer = null;
+
+/** Parse a simple KEY=VALUE .env text (no export, no multiline). */
+function parseEnvText(text) {
+  const out = {};
+  for (const line of String(text).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+/** Load GOOGLE_CLIENT_ID from ./.env (served as a static file). */
+async function loadEnv() {
+  try {
+    const res = await fetch('./.env', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const env = parseEnvText(await res.text());
+    if (env.GOOGLE_CLIENT_ID) {
+      GOOGLE_CLIENT_ID = env.GOOGLE_CLIENT_ID.trim();
+    }
+  } catch (err) {
+    console.warn('Could not load .env — set GOOGLE_CLIENT_ID in .env for Drive sync.', err);
+  }
+}
 
 // ---------- UTILITIES ----------
 function uid() {
@@ -836,7 +871,7 @@ function signOutGoogle() {
 function requestGoogleAuth() {
   return new Promise((resolve, reject) => {
     if (!GOOGLE_CLIENT_ID || GOOGLE_CLIENT_ID.startsWith('YOUR_')) {
-      showToast('Set GOOGLE_CLIENT_ID in app.js first', 'error');
+      showToast('Set GOOGLE_CLIENT_ID in .env first', 'error');
       reject(new Error('No client ID'));
       return;
     }
@@ -1138,7 +1173,9 @@ function scheduleMidnightRefresh() {
 }
 
 // ---------- INIT ----------
-function init() {
+async function init() {
+  await loadEnv();
+
   loadRecords();
   loadToken();
 
@@ -1189,8 +1226,8 @@ function init() {
   // Initial view
   switchView('home');
 
-  // Auto-sync on launch if token present
-  if (googleToken) {
+  // Auto-sync on launch if token present and client ID is configured
+  if (googleToken && GOOGLE_CLIENT_ID && !GOOGLE_CLIENT_ID.startsWith('YOUR_')) {
     setTimeout(() => doSync().catch(() => {}), 800);
   }
 }
