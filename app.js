@@ -138,9 +138,47 @@ function daysBetween(a, b) {
   return Math.round((b - a) / 86400000);
 }
 
-function formatAmount(n) {
-  if (n == null || isNaN(n)) return '₹0.00';
-  return '₹' + Number(n).toFixed(2);
+// Months are compared as one number: year * 12 + month index
+const monthNo = (d) => d.getFullYear() * 12 + d.getMonth();
+const monthLabel = (n) => new Date(Math.floor(n / 12), n % 12).toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+
+/** Year is worked out automatically: the occurrence from 6 months back to 5 months ahead. */
+function autoDueDate(monthIndex) {
+  const now = monthNo(new Date());
+  let n = new Date().getFullYear() * 12 + monthIndex;
+  if (n < now - 6) n += 12;
+  if (n > now + 5) n -= 12;
+  return monthEnd(Math.floor(n / 12), n % 12);
+}
+
+function isPremiumMonth(r, n) {
+  const due = dueOf(r);
+  return !!due && (n - monthNo(due)) % (MODES[r.mode] || 1) === 0;
+}
+
+function premiumState(r, n) {
+  if ((r.history || []).includes(n)) return 'Paid';
+  const due = monthNo(dueOf(r));
+  if (n < due) return 'No record';
+  const end = monthEnd(Math.floor(n / 12), n % 12);
+  const late = daysBetween(end, todayMidnight());
+  if (late >= 7) return 'Defaulter';
+  if (late >= 0) return 'Pending';
+  return 'Upcoming';
+}
+
+/** Every premium from the current due month to December of this year. */
+function scheduleHTML(r) {
+  const due = dueOf(r);
+  if (!due) return '';
+  const year = Math.max(new Date().getFullYear(), due.getFullYear());
+  let rows = '';
+  for (let n = monthNo(due); n <= year * 12 + 11; n += MODES[r.mode] || 1) {
+    rows += `<div class="detail-row"><span class="key">${monthLabel(n)}</span><span class="val">${premiumState(r, n)}</span></div>`;
+  }
+  const paid = [...(r.history || [])].sort((a, b) => b - a).map(monthLabel).join(', ');
+  return `<h3 class="sub-head">Premiums to pay up to Dec ${year}</h3><div class="detail-list">${rows}</div>
+    ${paid ? `<h3 class="sub-head">Paid earlier</h3><p class="paid-list">${paid}</p>` : ''}`;
 }
 
 function loadRecords() {
@@ -281,7 +319,7 @@ function homeCardHTML(r) {
     <div class="policy-card" data-id="${escapeHtml(r.id)}" role="button" tabindex="0">
       <div class="row-top">
         <span class="name">${escapeHtml(r.name)}</span>
-        <span class="amount">${formatAmount(r.amount)}</span>
+        <span class="amount">${formatMonth(r)}</span>
       </div>
       <div class="row-meta">
         <span>${escapeHtml(r.policyNumber)}</span>
@@ -302,7 +340,6 @@ function dataCardHTML(r) {
         <span>${escapeHtml(r.policyNumber)}</span>
         <span>${escapeHtml(r.mode)}</span>
         <span>Due ${formatMonth(r)}</span>
-        <span class="amount">${formatAmount(r.amount)}</span>
       </div>
     </div>`;
 }
@@ -403,23 +440,46 @@ function renderSearch() {
   runSearch();
 }
 
+let timeline = null; // selected month number, or null for all policies
+
 function renderData() {
   const el = document.getElementById('view-data');
   const sorted = [...records].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  const list = timeline === null ? sorted : sorted.filter((r) => isPremiumMonth(r, timeline));
+  const shown = timeline ?? monthNo(new Date());
+  const thisYear = new Date().getFullYear();
+  const years = new Set([Math.floor(shown / 12)]);
+  for (let y = thisYear - 10; y <= thisYear + 5; y++) years.add(y);
+  const card = (r) => timeline === null ? dataCardHTML(r)
+    : `<div class="policy-card" data-id="${escapeHtml(r.id)}" role="button" tabindex="0">
+        <div class="row-top"><span class="name">${escapeHtml(r.name)}</span><span class="amount">${premiumState(r, timeline)}</span></div>
+        <div class="row-meta"><span>${escapeHtml(r.policyNumber)}</span><span>${escapeHtml(r.mode)}</span></div>
+      </div>`;
+
   el.innerHTML = `
     <div class="data-header">
-      <span class="count-label">${records.length} polic${records.length === 1 ? 'y' : 'ies'}</span>
-      <button class="btn-sync" id="btn-sync-data" aria-label="Sync with Google Drive">
-        ${icons.cloud} Sync
-      </button>
+      <span class="count-label">${list.length} polic${list.length === 1 ? 'y' : 'ies'}${timeline === null ? '' : ' due in ' + monthLabel(timeline)}</span>
+      <button class="btn-sync" id="btn-sync-data" aria-label="Sync with Google Drive">${icons.cloud} Sync</button>
+    </div>
+    <div class="timeline">
+      <button class="theme-btn ${timeline === null ? 'active' : ''}" id="t-all">All</button>
+      <button class="theme-btn" id="t-prev" aria-label="Previous month">&lsaquo;</button>
+      <select id="t-month" aria-label="Month">${Array.from({ length: 12 }, (_, i) => `<option value="${i}" ${shown % 12 === i ? 'selected' : ''}>${new Date(2000, i).toLocaleDateString('en-IN', { month: 'short' })}</option>`).join('')}</select>
+      <select id="t-year" aria-label="Year">${[...years].sort().map((y) => `<option ${Math.floor(shown / 12) === y ? 'selected' : ''}>${y}</option>`).join('')}</select>
+      <button class="theme-btn" id="t-next" aria-label="Next month">&rsaquo;</button>
     </div>
     <div class="data-list">
-      ${sorted.length === 0
-        ? `<div class="empty-state">${icons.empty}<p>No policies yet. Tap + to add one.</p></div>`
-        : sorted.map(dataCardHTML).join('')}
+      ${list.length ? list.map(card).join('') : `<div class="empty-state">${icons.empty}<p>${records.length ? 'No premiums in this month' : 'No policies yet. Tap + to add one.'}</p></div>`}
     </div>`;
 
-  document.getElementById('btn-sync-data')?.addEventListener('click', () => doSync());
+  const go = (n) => { timeline = n; renderData(); };
+  const picked = () => Number(document.getElementById('t-year').value) * 12 + Number(document.getElementById('t-month').value);
+  document.getElementById('t-all').addEventListener('click', () => go(null));
+  document.getElementById('t-prev').addEventListener('click', () => go(shown - 1));
+  document.getElementById('t-next').addEventListener('click', () => go(shown + 1));
+  document.getElementById('t-month').addEventListener('change', () => go(picked()));
+  document.getElementById('t-year').addEventListener('change', () => go(picked()));
+  document.getElementById('btn-sync-data').addEventListener('click', () => doSync());
 }
 
 function renderSettings() {
@@ -521,9 +581,9 @@ function openDetail(id) {
         <div class="detail-row"><span class="key">Date of Birth</span><span class="val">${formatDate(r.dob)}</span></div>
         <div class="detail-row"><span class="key">Phone</span><span class="val">+91 ${escapeHtml(r.phone)}</span></div>
         <div class="detail-row"><span class="key">Due Month</span><span class="val">${formatMonth(r)}</span></div>
-        <div class="detail-row"><span class="key">Premium Amount</span><span class="val">${formatAmount(r.amount)}</span></div>
         <div class="detail-row"><span class="key">Status</span><span class="val">${status === 'none' ? '—' : status}</span></div>
       </div>
+      ${scheduleHTML(r)}
       <div class="sheet-actions">
         <button class="btn btn-secondary" id="btn-edit">${icons.edit} Edit</button>
         ${!r.paid ? `<button class="btn btn-primary" id="btn-paid">${icons.check} Mark as Paid</button>` : ''}
@@ -605,17 +665,7 @@ function openForm(id) {
             ${Array.from({ length: 12 }, (_, i) => `<option value="${i}" ${((r && dueOf(r)) || new Date()).getMonth() === i ? 'selected' : ''}>${new Date(2000, i).toLocaleDateString('en-IN', { month: 'long' })}</option>`).join('')}
           </select>
         </div>
-        <div class="form-group">
-          <label for="f-due-year">Due Year</label>
-          <input id="f-due-year" type="number" inputmode="numeric" min="2000" max="2100" value="${((r && dueOf(r)) || new Date()).getFullYear()}">
-        </div>
-        <div class="form-group">
-          <label for="f-amount">Premium Amount</label>
-          <div class="input-prefix">
-            <span class="prefix">₹</span>
-            <input id="f-amount" type="number" inputmode="decimal" step="0.01" min="0" required value="${r?.amount != null ? Number(r.amount).toFixed(2) : ''}" placeholder="0.00">
-          </div>
-        </div>
+        <p class="paid-list" id="due-preview"></p>
         <div class="sheet-actions" style="margin-top:8px">
           <button type="submit" class="btn btn-primary">${isEdit ? 'Save Changes' : 'Add Policy'}</button>
           <button type="button" class="btn btn-secondary" id="btn-cancel-form">Cancel</button>
@@ -624,6 +674,15 @@ function openForm(id) {
     </div>`;
 
   overlay.classList.add('open');
+  const monthSelect = document.getElementById('f-due-month');
+  const preview = () => {
+    const m = Number(monthSelect.value);
+    const old = r && dueOf(r);
+    const d = old && old.getMonth() === m ? old : autoDueDate(m);
+    document.getElementById('due-preview').textContent = `Next premium: ${monthLabel(monthNo(d))}`;
+  };
+  monthSelect.addEventListener('change', preview);
+  preview();
   sheet.querySelector('.sheet-close').addEventListener('click', closeSheet);
   document.getElementById('btn-cancel-form').addEventListener('click', closeSheet);
   document.getElementById('policy-form').addEventListener('submit', (e) => {
@@ -645,8 +704,6 @@ function submitForm() {
   const dobRaw = document.getElementById('f-dob').value;
   const phone = document.getElementById('f-phone').value.trim().replace(/\D/g, '');
   const dueMonth = Number(document.getElementById('f-due-month').value);
-  const dueYear = Number(document.getElementById('f-due-year').value);
-  const amountStr = document.getElementById('f-amount').value;
 
   if (!policyNumber) {
     showToast('Policy number is required', 'error');
@@ -665,16 +722,8 @@ function submitForm() {
     showToast(dob ? 'Date of birth cannot be in the future' : 'Date of birth is missing or invalid', 'error');
     return;
   }
-  if (!Number.isInteger(dueYear) || dueYear < 2000 || dueYear > 2100) {
-    showToast('Due year must be between 2000 and 2100', 'error');
-    return;
-  }
-  const dueDate = monthEnd(dueYear, dueMonth);
-  const amount = parseFloat(amountStr);
-  if (isNaN(amount) || amount < 0) {
-    showToast(amountStr ? 'Premium amount cannot be negative' : 'Premium amount is required', 'error');
-    return;
-  }
+  const oldDue = editingId && dueOf(records.find((x) => x.id === editingId) || {});
+  const dueDate = oldDue && oldDue.getMonth() === dueMonth ? oldDue : autoDueDate(dueMonth);
 
   if (!editingId) {
     // Duplicate check on create
@@ -691,7 +740,6 @@ function submitForm() {
       phone,
       dueDate: formatDate(dueDate),
       dueDay: dueDate.getDate(),
-      amount: Math.round(amount * 100) / 100,
       paid: false,
       updatedAt: Date.now()
     });
@@ -707,7 +755,6 @@ function submitForm() {
       dob: formatDate(dob),
       phone,
       dueDate: formatDate(dueDate),
-      amount: Math.round(amount * 100) / 100,
       updatedAt: Date.now()
     };
   }
@@ -724,6 +771,8 @@ function markPaid(id) {
   const idx = records.findIndex((r) => r.id === id);
   if (idx === -1) return;
   const r = records[idx];
+  const paidFor = dueOf(r);
+  if (paidFor) r.history = [...new Set([...(r.history || []), monthNo(paidFor)])];
   r.dueDate = advanceDueDate(r);
   r.paid = false; // new cycle starts unpaid
   r.updatedAt = Date.now();
@@ -816,17 +865,15 @@ function readImported(x) {
   const dob = parseDate(x.dob);
   const due = parseDate(x.dueDate);
   const phone = String(x.phone || '').replace(/\D/g, '');
-  const amount = Number(x.amount);
   if (!String(x.name || '').trim()) throw new Error('name is missing');
   if (!(x.mode in MODES)) throw new Error(`unknown mode "${x.mode}"`);
   if (!dob) throw new Error('date of birth is missing or invalid');
   if (!due) throw new Error('due date is missing or invalid');
   if (phone.length !== 10) throw new Error('phone must be exactly 10 digits');
-  if (x.amount === '' || x.amount == null || !Number.isFinite(amount) || amount < 0) throw new Error('premium amount is invalid');
   return {
     id: String(x.id || uid()), policyNumber: String(x.policyNumber).trim(), name: String(x.name).trim(),
     mode: x.mode, dob: formatDate(dob), phone, dueDate: formatDate(due),
-    dueDay: Number(x.dueDay) || due.getDate(), amount, paid: x.paid === true,
+    history: Array.isArray(x.history) ? x.history.filter(Number.isInteger) : [], paid: x.paid === true,
     updatedAt: Number(x.updatedAt) || Date.now()
   };
 }

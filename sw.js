@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lic-manager-v4';
+const CACHE_NAME = 'lic-manager-v5';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
