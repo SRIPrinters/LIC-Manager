@@ -482,6 +482,18 @@ function renderData() {
   document.getElementById('btn-sync-data').addEventListener('click', () => doSync());
 }
 
+// Chrome and Edge let the app offer its own install button
+let installPrompt = null;
+addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  installPrompt = e;
+  if (currentView === 'settings') renderSettings();
+});
+addEventListener('appinstalled', () => {
+  installPrompt = null;
+  if (currentView === 'settings') renderSettings();
+});
+
 function renderSettings() {
   const el = document.getElementById('view-settings');
   const pref = getPreferredTheme();
@@ -541,12 +553,19 @@ function renderSettings() {
         <button class="btn-settings danger" id="btn-clear">Clear</button>
       </div>
     </div>
+    ${installPrompt ? '<button class="btn btn-secondary" id="btn-install">Install app</button>' : ''}
     <div class="settings-footer" style="overflow-wrap:anywhere">
       Authorised redirect URI: ${escapeHtml(redirectUri())}
       ${envError ? `<br><strong>${escapeHtml(envError)}</strong>` : ''}
     </div>
     <div class="settings-footer">LIC Manager v${APP_VERSION}</div>
     <input type="file" id="import-file" accept="application/json,.json" hidden>`;
+  document.getElementById('btn-install')?.addEventListener('click', async () => {
+    const prompt = installPrompt;
+    installPrompt = null;
+    await prompt.prompt();
+    renderSettings();
+  });
 
   el.querySelectorAll('.theme-btn').forEach((btn) => {
     btn.addEventListener('click', () => setTheme(btn.dataset.theme));
