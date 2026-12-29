@@ -1187,6 +1187,59 @@ function enableElasticScroll() {
   addEventListener('touchcancel', release);
 }
 
+/** Compare the saved copy of each app file with what the server has now. */
+async function checkForUpdate() {
+  if (document.getElementById('update-popup') || !navigator.onLine || !window.caches) return;
+  try {
+    for (const request of await caches.keys().then(async (names) => (await Promise.all(names.map(async (n) => (await caches.open(n)).keys()))).flat())) {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/.env')) continue;
+      const saved = await caches.match(request);
+      url.searchParams.set('fresh', Date.now()); // skips the service worker cache
+      const live = await fetch(url, { cache: 'no-store' });
+      if (!saved || !live.ok) continue;
+      const [x, y] = await Promise.all([saved.arrayBuffer(), live.arrayBuffer()]);
+      const a = new Uint8Array(x);
+      const b = new Uint8Array(y);
+      if (a.length !== b.length || a.some((v, i) => v !== b[i])) return showUpdatePopup();
+    }
+  } catch { /* offline or interrupted: check again later */ }
+}
+
+function showUpdatePopup() {
+  if (document.getElementById('update-popup')) return;
+  const el = document.createElement('div');
+  el.id = 'update-popup';
+  el.innerHTML = `<div role="alertdialog" aria-modal="true" aria-labelledby="update-title">
+    <h2 id="update-title">Update available</h2>
+    <p>A new version of LIC Manager is ready.</p>
+    <button class="btn btn-primary" type="button">Update now</button></div>`;
+  document.body.appendChild(el);
+  const button = el.querySelector('button');
+  button.focus();
+  button.addEventListener('click', applyUpdate);
+}
+
+/** Deep refresh: download every file again, then reload. Policy data is not touched. */
+async function applyUpdate(e) {
+  const button = e.currentTarget;
+  button.disabled = true;
+  button.textContent = 'Updating…';
+  try {
+    for (const name of await caches.keys()) {
+      const cache = await caches.open(name);
+      const urls = (await cache.keys()).map((r) => r.url).filter((u) => !new URL(u).pathname.endsWith('/.env'));
+      await cache.addAll(urls.map((u) => new Request(u, { cache: 'reload' })));
+    }
+    await (await navigator.serviceWorker.getRegistration())?.update();
+    location.reload();
+  } catch (err) {
+    button.disabled = false;
+    button.textContent = 'Update now';
+    showToast(`Update failed: ${err.message}`, 'error');
+  }
+}
+
 function init() {
   enableElasticScroll();
   applyTheme(getPreferredTheme()); // first, to avoid a flash of the wrong theme
@@ -1239,7 +1292,10 @@ function init() {
 
   // Register service worker
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
+    checkForUpdate();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForUpdate(); });
+    setInterval(checkForUpdate, 5 * 60 * 1000);
   }
 
   // Initial view
